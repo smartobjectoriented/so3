@@ -48,8 +48,7 @@ static inline int test_bit(int nr, const volatile unsigned long *addr)
 #define clear_bit(nr, p) ((void) __atomic_fetch_and(&(p)[BITOP_WORD(nr)], ~BITOP_MASK(nr), __ATOMIC_SEQ_CST))
 #define change_bit(nr, p) ((void) __atomic_fetch_xor(&(p)[BITOP_WORD(nr)], BITOP_MASK(nr), __ATOMIC_SEQ_CST))
 
-#define test_and_set_bit(nr, p) \
-	(!!(__atomic_fetch_or(&(p)[BITOP_WORD(nr)], BITOP_MASK(nr), __ATOMIC_SEQ_CST) & BITOP_MASK(nr)))
+#define test_and_set_bit(nr, p) (!!(__atomic_fetch_or(&(p)[BITOP_WORD(nr)], BITOP_MASK(nr), __ATOMIC_SEQ_CST) & BITOP_MASK(nr)))
 #define test_and_clear_bit(nr, p) \
 	(!!(__atomic_fetch_and(&(p)[BITOP_WORD(nr)], ~BITOP_MASK(nr), __ATOMIC_SEQ_CST) & BITOP_MASK(nr)))
 #define test_and_change_bit(nr, p) \
