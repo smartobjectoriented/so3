@@ -59,8 +59,7 @@ static inline int __atomic_add_unless(atomic_t *v, int a, int u)
 {
 	int c = atomic_read(v);
 
-	while (c != u && !__atomic_compare_exchange_n(&v->counter, &c, c + a, false, __ATOMIC_SEQ_CST,
-						      __ATOMIC_SEQ_CST))
+	while (c != u && !__atomic_compare_exchange_n(&v->counter, &c, c + a, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
 		;
 
 	return c;
@@ -84,11 +83,11 @@ static inline int __atomic_add_unless(atomic_t *v, int a, int u)
 
 #define xchg(ptr, x) __atomic_exchange_n((ptr), (x), __ATOMIC_SEQ_CST)
 
-#define cmpxchg(ptr, o, n)                                                                                 \
-	({                                                                                                 \
-		__typeof__(*(ptr)) __old = (o);                                                            \
+#define cmpxchg(ptr, o, n)                                                                                  \
+	({                                                                                                  \
+		__typeof__(*(ptr)) __old = (o);                                                             \
 		__atomic_compare_exchange_n((ptr), &__old, (n), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); \
-		__old;                                                                                     \
+		__old;                                                                                      \
 	})
 
 #define atomic_xchg(v, new) xchg(&((v)->counter), (new))
