@@ -139,22 +139,27 @@ static int pipe_read(int gfd, void *buffer, int count)
  *
  * The pipe_desc lock is hold before at the entry of this function.
  */
-static int pipe_write_byte(pipe_desc_t *pd, char value)
+static int pipe_write_byte(pipe_desc_t *pd, int gfd, char value)
 {
-	/* While no empty locations, place thread in waiting state */
-	while (pipe_full(pd)) {
+	/*
+	 * While no empty locations, place thread in waiting state. A wake-up
+	 * may be a stale credit (every read completes wait_for_reader, even
+	 * when it freed no space), so loop until there is actually room;
+	 * only give up when the read end is closed.
+	 */
+
+	while (pipe_full(pd) && (otherend(gfd) != -1)) {
 		/* FIXME : timeout  ?*/
 		mutex_unlock(&pd->lock);
 
 		wait_for_completion(&pd->wait_for_reader);
 
 		mutex_lock(&pd->lock);
-
-		/* FIXME signal or timeout */
-		if (pipe_full(pd))
-			/* No readers left, error */
-			return -1;
 	}
+
+	if (pipe_full(pd))
+		/* No readers left, error */
+		return -1;
 
 	((char *) pd->pipe_buf)[pd->pos_write] = value; /* Set new buffer value */
 
@@ -183,7 +188,7 @@ static int pipe_write(int gfd, const void *buffer, int count)
 	}
 
 	for (pos = 0; pos < count; pos++) {
-		ret = pipe_write_byte(pd, *((char *) buffer + pos));
+		ret = pipe_write_byte(pd, gfd, *((char *) buffer + pos));
 		if (ret < 0) {
 			mutex_unlock(&pd->lock);
 			return -EPIPE;
@@ -205,14 +210,29 @@ static int pipe_close(int gfd)
 {
 	struct pipe_desc *pd = vfs_get_priv(gfd);
 	uint32_t opflags = vfs_get_access_mode(gfd);
+	int other_gfd;
 	void *privdata;
 
 	privdata = vfs_get_priv(gfd);
 	ASSERT(privdata != NULL);
 
-	/* Check if some threads are waiting on it, and if yes and the pipe has nobody
-	 * connected on one extremity, it wakes up the waiting threads.
+	/* Remember the other end now: otherend() resolves it through
+	 * pd->gfd[], and once this end's slot is cleared below it would
+	 * report -1 and free the pipe while the other end is still open.
 	 */
+
+	other_gfd = otherend(gfd);
+
+	/* Mark this end closed before signalling the other side, so a woken
+	 * reader or writer observes the closed end in its wait condition and
+	 * stops waiting instead of sleeping again on a credit nobody will ever
+	 * re-issue.
+	 */
+
+	if (pd->gfd[0] == gfd)
+		pd->gfd[0] = -1;
+	else
+		pd->gfd[1] = -1;
 
 	if (opflags == O_RDONLY)
 		complete(&pd->wait_for_reader);
@@ -220,18 +240,10 @@ static int pipe_close(int gfd)
 	if (opflags == O_WRONLY)
 		complete(&pd->wait_for_writer);
 
-	/* If there is no reader/writer anymore (i.e. gfd->refcount = 0), we can
-	 * destroy the pipe.
-	 */
-
-	if (otherend(gfd) == -1) {
+	/* If there is no reader/writer anymore, we can destroy the pipe. */
+	if (other_gfd == -1) {
 		free(pd->pipe_buf);
 		free(pd); /* Finally, free the main pipe descriptor */
-	} else {
-		if (pd->gfd[0] == gfd)
-			pd->gfd[0] = -1;
-		else
-			pd->gfd[1] = -1;
 	}
 
 	return 0;
