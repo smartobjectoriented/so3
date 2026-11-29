@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2014-2019 Daniel Rossier <daniel.rossier@heig-vd.ch>
+ * Copyright (C) 2014-2026 Daniel Rossier <daniel.rossier@heig-vd.ch>
  * Copyright (C) 2016-2017 Alexandre Malki <alexandre.malki@heig-vd.ch>
  * Copyright (C) 2016-2017 Xavier Ruppen <xavier.ruppen@heig-vd.ch>
  * 
@@ -774,8 +774,17 @@ SYSCALL_DEFINE3(open, const char *, filename, int, flags, mode_t, mode)
 
 open_failed:
 
+	/* Release everything vfs_open() set up for this fd, like close() does:
+	 * unreference the process fd table, then free the global entry. */
+
+	current()->pcb->fd_array[fd] = -1;
+
+	if (open_fds[gfd]->filename)
+		free(open_fds[gfd]->filename);
+
 	free(open_fds[gfd]);
 	open_fds[gfd] = NULL;
+
 	mutex_unlock(&vfs_lock);
 
 	return ret;
