@@ -1005,13 +1005,8 @@ static void gic_handle(void *data)
 			gic_eoi_irq(irqstat, false);
 		}
 #else
-		if (irq_nr < 16) {
-			irq_to_desc(irq_nr)->irq_ops->handle_high(irq_nr);
-			gic_eoi_irq(irq_nr, false);
-		} else {
-			irq_to_desc(irq_nr)->irq_ops->handle_high(irq_nr);
-			gic_eoi_irq(irq_nr, false);
-		}
+		irq_to_desc(irq_nr)->irq_ops->handle_high(irq_nr);
+		gic_eoi_irq(irqstat, false);
 #endif
 
 	} while (true);
