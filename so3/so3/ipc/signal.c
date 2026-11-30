@@ -270,18 +270,23 @@ SYSCALL_DEFINE2(kill, int, pid, int, sig)
 
 	if (sig < 0 || sig >= _NSIG) {
 		LOG_ERROR("<kernel> %s: signal number not valid!\n", __func__);
-		return -1;
+		local_irq_restore(flags);
+		return -EINVAL;
 	}
 
 	proc = find_proc_by_pid(pid);
 	if (proc == NULL) {
 		LOG_ERROR("<kernel> %s: No process having the PID %d found!\n", __func__, pid);
-		return -1;
+		local_irq_restore(flags);
+		return -ESRCH;
 	}
 
-	/* Can send the signal only to living process. */
+	/*
+	 * Can send the signal only to living process. Signal 0 only checks that
+	 * the process exists: it has no bit, and (sig - 1) would shift by -1.
+	 */
 
-	if (proc->state != PROC_STATE_ZOMBIE) {
+	if (sig && (proc->state != PROC_STATE_ZOMBIE)) {
 		/* Set the corresponding bit in the pcb signals bitmap */
 		proc->sigset_map.sigmap[(sig - 1) / _NSIG_BPE] |= 1UL << (sig - 1) % _NSIG_BPE;
 
