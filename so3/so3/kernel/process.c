@@ -104,20 +104,20 @@ pcb_t *find_proc_by_pid(uint32_t pid)
 }
 
 /*
- * Look for a process which is in zombie state and requires to be cleaned.
- * This is used by waitpid() when pid arg = -1.
+ * Look for a child of parent which is in zombie state and requires to be
+ * cleaned. This is used by waitpid() when pid arg = -1.
  * We care about keeping the existence of the PCB as long as the process still
  * has children, that's why we might have some process already cleaned up with
  * no main_thread anymore.
  */
-pcb_t *find_proc_zombie_to_clean(void)
+pcb_t *find_proc_zombie_to_clean(pcb_t *parent)
 {
 	pcb_t *pcb;
 	struct list_head *pos;
 
 	list_for_each(pos, &proc_list) {
 		pcb = list_entry(pos, pcb_t, list);
-		if ((pcb->state == PROC_STATE_ZOMBIE) && (pcb->main_thread != NULL))
+		if ((pcb->parent == parent) && (pcb->state == PROC_STATE_ZOMBIE) && (pcb->main_thread != NULL))
 			return pcb;
 	}
 
@@ -988,7 +988,7 @@ SYSCALL_DEFINE4(wait4, int, pid, uint32_t *, wstatus, uint32_t, options, void *,
 	flags = local_irq_save();
 
 	if (pid == -1) {
-		child = find_proc_zombie_to_clean();
+		child = find_proc_zombie_to_clean(current()->pcb);
 		if (!child) {
 			local_irq_restore(flags);
 			return -ECHILD;
@@ -997,18 +997,18 @@ SYSCALL_DEFINE4(wait4, int, pid, uint32_t *, wstatus, uint32_t, options, void *,
 	} else {
 		/* Get the child process identified by its pid. */
 		child = find_proc_by_pid(pid);
-		if (!child) {
-			if (wstatus != NULL)
-				*wstatus = ~0x7f; /* !WTERMSIG -> WIFEXITED true */
+		if (!child || (child->parent != current()->pcb)) {
+			local_irq_restore(flags);
 			return -ECHILD;
 		}
 	}
 	/* In the case the of NOHANG if the child did not change state,
          * the waitpid return 0;
          */
-	if (options & WNOHANG)
-		if (child->state != PROC_STATE_ZOMBIE)
-			return 0;
+	if ((options & WNOHANG) && (child->state != PROC_STATE_ZOMBIE)) {
+		local_irq_restore(flags);
+		return 0;
+	}
 
 	if (child->state != PROC_STATE_WAITING) {
 		/* This child is now the foreground process: console signals
@@ -1026,11 +1026,13 @@ SYSCALL_DEFINE4(wait4, int, pid, uint32_t *, wstatus, uint32_t, options, void *,
 	/* Free the page tables used for this process */
 	reset_root_pgtable(child->pgtable, true);
 
-	/* Get the exit code left in the PCB by the child */
-	if (wstatus) {
-		*wstatus = ~0x7f; /* !WTERMSIG -> WIFEXITED true */
-		*wstatus |= ((char) child->exit_status) << 8;
-	}
+	/*
+	 * Get the exit code left in the PCB by the child: bits 0-6 clear for
+	 * WIFEXITED, the code in bits 8-15 for WEXITSTATUS.
+	 */
+
+	if (wstatus)
+		*wstatus = (child->exit_status & 0xff) << 8;
 
 	/*
 	 * SO3 approach consists in avoiding having orphan process.
