@@ -51,11 +51,46 @@ def __do_rootfs_mount(d):
         # Change back to the original working directory
         os.chdir(original_cwd)
     else:
-        os.chdir(IB_ROOTFS_PATH)
-        os.system("./mount.sh")
+        __do_rootfs_fat_mount(IB_ROOTFS_PATH)
 
-        # Change back to the original working directory
-        os.chdir(original_cwd)
+# The SO3 rootfs.fat, loop-mounted at rootfs/fs. Every step is checked: a
+# deploy that went on after a failed mount would copy into a bare fs/
+# directory and leave the image untouched. Only this image's loop device is
+# detached (see utils_loop_detach).
+
+def __do_rootfs_fat_mount(path):
+    import os
+    import time
+
+    image = os.path.join(path, "rootfs.fat")
+    mnt = os.path.join(path, "fs")
+    os.makedirs(mnt, exist_ok=True)
+
+    devname = utils_sudo(["losetup", "--partscan", "--find", "--show", image],
+                         capture_output=True, text=True, check=True).stdout.strip()
+
+    try:
+        for _ in range(100):
+            if os.path.exists(devname + "p1"):
+                break
+            time.sleep(0.2)
+        else:
+            bb.fatal(f"{devname}p1 did not appear after attaching {image}")
+
+        utils_sudo(["mount", devname + "p1", mnt], check=True)
+    except BaseException:
+        utils_loop_detach(image)
+        raise
+
+def __do_rootfs_fat_umount(path):
+    import os
+
+    # An unmount that fails stops here: removing fs/ while it is still
+    # mounted would delete the image's contents.
+
+    utils_sudo(["umount", os.path.join(path, "fs")], check=True)
+    utils_loop_detach(os.path.join(path, "rootfs.fat"))
+    os.rmdir(os.path.join(path, "fs"))
 
 def __do_rootfs_umount(d):
     import os
@@ -146,11 +181,7 @@ def __do_rootfs_umount(d):
         # Change back to the original working directory
         os.chdir(original_cwd)
     else:
-        os.chdir(IB_ROOTFS_PATH)
-        os.system("./umount.sh")
-
-        # Change back to the original working directory
-        os.chdir(original_cwd)
+        __do_rootfs_fat_umount(IB_ROOTFS_PATH)
 
 do_rootfs_mount[nostamp] = "1"
 

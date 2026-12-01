@@ -86,7 +86,7 @@ python do_deploy() {
         __do_rootfs_mount(d)
 
         # The SO3 rootfs.fat is loop-mounted at rootfs/fs as root
-        # (rootfs/mount.sh), so the copy must be privileged. The split
+        # (__do_rootfs_fat_mount), so the copy must be privileged. The split
         # debug-info files (*.debug) are host-side gdb symbols, not
         # runtime artifacts — keep them out of the (small) rootfs.
         # -r only (no -a): vfat rejects chown/owner/perms preservation.
