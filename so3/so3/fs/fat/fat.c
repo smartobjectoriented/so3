@@ -68,6 +68,10 @@ struct stream {
 struct fat_entry {
 	/* Type of entry */
 	int tentry;
+
+	/* O_APPEND: every write goes to the end of the file */
+	bool append;
+
 	union {
 		FIL file;
 		struct stream dir;
@@ -134,29 +138,35 @@ static int open_fat_file(int fd, const char *path, struct fat_entry *ptrent)
 	flags |= vfs_get_access_mode(fd);
 	flags |= vfs_get_operating_mode(fd);
 
-	if (O_TRUNC & flags) {
-		fat_flags |= FA_CREATE_ALWAYS;
-	} else if (O_CREAT & flags) {
-		fat_flags |= FA_CREATE_NEW;
-	} else if (O_APPEND) {
+	/* O_CREAT alone opens an existing file as is; O_TRUNC is applied below,
+	 * so that it also truncates a file opened without O_CREAT. */
+
+	if (O_CREAT & flags)
+		fat_flags |= (O_EXCL & flags) ? FA_CREATE_NEW : FA_OPEN_ALWAYS;
+	else
 		fat_flags |= FA_OPEN_EXISTING;
-	}
 
 	/* At least */
 	fat_flags |= FA_READ;
 
-	if (O_WRONLY & flags) {
+	if ((O_WRONLY | O_RDWR) & flags)
 		fat_flags |= FA_WRITE;
-	} else if (O_RDWR & flags) {
-		fat_flags |= (FA_WRITE | FA_READ);
-	}
-
-	if (O_EXCL & flags) {
-		fat_flags |= FA_CREATE_ALWAYS;
-	}
 
 	rc = f_open(&ptrent->entry.file, path, fat_flags);
-	return -fresult_to_errno(rc);
+	if (rc)
+		return -fresult_to_errno(rc);
+
+	if ((O_TRUNC & flags) && (fat_flags & FA_WRITE)) {
+		rc = f_truncate(&ptrent->entry.file);
+		if (rc) {
+			f_close(&ptrent->entry.file);
+			return -fresult_to_errno(rc);
+		}
+	}
+
+	ptrent->append = !!(O_APPEND & flags);
+
+	return 0;
 }
 
 /* @brief: This remove the last occurence the char '/'
@@ -246,6 +256,9 @@ int fat_write(int fd, const void *buffer, int count)
 	if (ptrent->tentry != TYPE_FILE) {
 		return -EINVAL;
 	}
+
+	if (ptrent->append && (rc = f_lseek(&ptrent->entry.file, f_size(&ptrent->entry.file))))
+		return -fresult_to_errno(rc);
 
 	if ((rc = f_write(&ptrent->entry.file, buffer, count, (unsigned *) &bwritten))) {
 		return -fresult_to_errno(rc);
