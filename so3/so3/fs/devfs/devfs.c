@@ -57,20 +57,17 @@ int devfs_close(int fd)
 	return 0;
 }
 
-struct dirent *devfs_readdir(int fd)
+int devfs_readdir(int fd, struct dirent *dent)
 {
-	struct dirent *dent;
 	devfs_data *priv = (devfs_data *) vfs_get_priv(fd);
 	bool is_single_entry;
-
-	dent = &priv->dent;
 
 	/* Whenever we are done with a certain devclass entry this pointer is null */
 	if (!priv->current_devclass) {
 		priv->current_devclass = devclass_get_by_index(priv->current_devclass_index);
 
 		if (!priv->current_devclass) {
-			return NULL;
+			return 0;
 		}
 		priv->current_devclass_entry_id = priv->current_devclass->id_start;
 	}
@@ -99,7 +96,7 @@ struct dirent *devfs_readdir(int fd)
 		/* else keep the same devclass */
 		priv->current_devclass_entry_id++;
 	}
-	return dent;
+	return 1;
 }
 static struct file_operations devfs_ops = {
 	.open = devfs_open,

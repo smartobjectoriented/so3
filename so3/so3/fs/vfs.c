@@ -810,8 +810,9 @@ SYSCALL_DEFINE4(openat, int, dirfd, const char *, filename, int, flags, mode_t, 
  */
 SYSCALL_DEFINE3(getdents64, int, fd, struct dirent *, buf, size_t, count)
 {
-	struct dirent *dirent;
-	int gfd;
+	struct dirent dirent;
+	size_t len = 0;
+	int gfd, ret = 0;
 
 	/* Dirent d_name should be a flexible array, which is not the case here.
 	   So ensure that the given dirent can actually our full dirent. */
@@ -838,18 +839,30 @@ SYSCALL_DEFINE3(getdents64, int, fd, struct dirent *, buf, size_t, count)
 		return -EBADF;
 	}
 
-	dirent = open_fds[gfd]->fops->readdir(gfd);
-	if (!dirent) {
-		mutex_unlock(&vfs_lock);
-		return -EINVAL;
-	}
+	/* Every record has the same size, so as many as fit can be read without
+	 * consuming an entry that would then not fit. 0 means end of directory. */
 
-	dirent->d_reclen = sizeof(struct dirent);
-	memcpy(buf, dirent, dirent->d_reclen);
+	while (len + sizeof(struct dirent) <= count) {
+		memset(&dirent, 0, sizeof(dirent));
+
+		ret = open_fds[gfd]->fops->readdir(gfd, &dirent);
+		if (ret <= 0)
+			break;
+
+		dirent.d_reclen = sizeof(struct dirent);
+		memcpy((char *) buf + len, &dirent, sizeof(struct dirent));
+
+		len += sizeof(struct dirent);
+	}
 
 	mutex_unlock(&vfs_lock);
 
-	return sizeof(struct dirent);
+	/* An error after some entries is reported by the next call. */
+
+	if (len)
+		return len;
+
+	return ret;
 }
 
 /*
