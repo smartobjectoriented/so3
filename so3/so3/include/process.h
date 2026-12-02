@@ -173,6 +173,8 @@ SYSCALL_DECLARE(fork, void);
 SYSCALL_DECLARE(clone, unsigned long flags, unsigned long newsp, int *parent_tid, unsigned long tls, int *child_tid);
 SYSCALL_DECLARE(exit_group, int exit_status);
 
+void process_exit(int exit_status);
+
 #ifdef CONFIG_ARCH_X86_64
 SYSCALL_DECLARE(arch_prctl, int code, unsigned long addr);
 #endif
