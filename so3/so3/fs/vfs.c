@@ -76,14 +76,14 @@ int vfs_get_gfd(int localfd)
 	int gfd;
 
 	/* Basic validation of fd */
-	if (localfd < 0)
+	if ((localfd < 0) || (localfd >= FD_MAX))
 		return -1;
 
 	mutex_lock(&vfs_lock);
 
 	gfd = pcb->fd_array[localfd];
 
-	if (!open_fds[gfd]) {
+	if ((gfd < 0) || !open_fds[gfd]) {
 		mutex_unlock(&vfs_lock);
 		return -1;
 	}
@@ -865,6 +865,9 @@ SYSCALL_DEFINE1(close, int, fd)
 	if ((!pcb) || (fd < 0))
 		return 0;
 
+	if (fd >= FD_MAX)
+		return -EBADF;
+
 	mutex_lock(&vfs_lock);
 
 	/* Get the global file descriptor */
@@ -935,24 +938,31 @@ SYSCALL_DEFINE3(dup3, int, oldfd, int, newfd, int, flags)
  */
 SYSCALL_DEFINE2(dup2, int, oldfd, int, newfd)
 {
-	if ((newfd < 0) || (newfd > MAX_FDS))
-		return -EBADF;
+	int gfd;
 
-	if ((oldfd < 0) || (oldfd > MAX_FDS))
+	/* Both are indexes in the process fd table, not in open_fds[]. */
+
+	if ((newfd < 0) || (newfd >= FD_MAX))
 		return -EBADF;
 
 	mutex_lock(&vfs_lock);
 
-	if (vfs_get_gfd(oldfd) < 0) {
+	gfd = vfs_get_gfd(oldfd);
+	if (gfd < 0) {
 		mutex_unlock(&vfs_lock);
 
 		return -EBADF;
 	}
 
-	if (vfs_get_gfd(oldfd) != vfs_get_gfd(newfd))
-		sys_do_close(newfd);
+	if (gfd == vfs_get_gfd(newfd)) {
+		mutex_unlock(&vfs_lock);
 
-	vfs_link_fd(newfd, vfs_get_gfd(oldfd));
+		return newfd;
+	}
+
+	sys_do_close(newfd);
+
+	vfs_link_fd(newfd, gfd);
 
 	mutex_unlock(&vfs_lock);
 
@@ -969,22 +979,24 @@ SYSCALL_DEFINE2(dup2, int, oldfd, int, newfd)
 SYSCALL_DEFINE1(dup, int, oldfd)
 {
 #ifdef CONFIG_PROC_ENV
-	int newfd;
-
-	if (oldfd < 0 || oldfd > MAX_FDS)
-		return -EBADF;
+	int newfd, gfd;
 
 	mutex_lock(&vfs_lock);
+
+	gfd = vfs_get_gfd(oldfd);
+	if (gfd < 0) {
+		mutex_unlock(&vfs_lock);
+		return -EBADF;
+	}
 
 	/* Retrieve a unused process fd */
 	newfd = proc_new_fd(current()->pcb);
 	if (newfd < 0) {
 		mutex_unlock(&vfs_lock);
-		return newfd;
+		return -EMFILE;
 	}
 
-	/* Link it with the  */
-	vfs_link_fd(newfd, vfs_get_gfd(oldfd));
+	vfs_link_fd(newfd, gfd);
 
 	mutex_unlock(&vfs_lock);
 
