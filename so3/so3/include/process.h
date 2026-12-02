@@ -142,6 +142,9 @@ struct pcb {
 	/* Manage a completion until all running threads complete (used with pthread_exit()) */
 	completion_t threads_active;
 
+	/* Completed each time a child terminates, for wait4() on any child */
+	completion_t child_exit;
+
 	/* List of signals handlers for this process */
 	sigaction_t sa[_NSIG];
 
