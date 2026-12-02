@@ -25,7 +25,6 @@
 typedef struct {
 	int current_devclass_index;
 	int current_devclass_entry_id;
-	struct dirent dent;
 	struct devclass *current_devclass;
 } devfs_data;
 

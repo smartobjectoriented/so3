@@ -144,7 +144,7 @@ struct file_operations {
 	int (*write)(int fd, const void *buffer, int count);
 	off_t (*lseek)(int fd, off_t off, int whence);
 	int (*ioctl)(int fd, unsigned long cmd, unsigned long args);
-	struct dirent *(*readdir)(int fd);
+	int (*readdir)(int fd, struct dirent *dent);
 	int (*mkdir)(int fd, void *);
 	int (*stat)(const char *path, struct stat *st);
 	int (*mmap)(int fd, addr_t virt_addr, uint32_t page_count, off_t offset);

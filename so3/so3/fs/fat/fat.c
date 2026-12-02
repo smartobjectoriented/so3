@@ -62,7 +62,6 @@ static time_t days_in_year[] = {
 };
 
 struct stream {
-	struct dirent entry;
 	DIR dir_ctx;
 };
 
@@ -354,31 +353,31 @@ int fat_unmount(const char *mount_point)
 	return 0;
 }
 
-struct dirent *fat_readdir(int fd)
+/*
+ * Read the next directory entry into dent. Returns 1 when an entry was
+ * stored, 0 at the end of the directory, a negative errno on error.
+ */
+
+int fat_readdir(int fd, struct dirent *dent)
 {
 	struct fat_entry *ptrent = (struct fat_entry *) vfs_get_priv(fd);
-	struct dirent *dent;
 	DIR *tmp_dir;
 	FILINFO fno;
 	char *fn;
-	int rc;
+	FRESULT rc;
 
 	if (ptrent->tentry != TYPE_FOLDER)
-		return NULL;
+		return -ENOTDIR;
 
-	dent = &ptrent->entry.dir.entry;
 	tmp_dir = &ptrent->entry.dir.dir_ctx;
 
 	rc = f_readdir(tmp_dir, &fno);
-
-	/* Error while readding dir */
 	if (rc)
-		return NULL;
+		return -fresult_to_errno(rc);
 
-	/* No more file/folder */
 	LOG_DEBUG("altname = %s , fname = %s\n", fno.altname, fno.fname);
 	if (fno.fname[0] == 0)
-		return NULL;
+		return 0;
 
 	/* Depending if altname or fname is used */
 	fn = *fno.fname ? fno.fname : fno.altname;
@@ -391,7 +390,7 @@ struct dirent *fat_readdir(int fd)
 
 	strcpy(dent->d_name, fn);
 
-	return (void *) dent;
+	return 1;
 }
 
 int fat_unlink(int fd, void *path)
