@@ -43,6 +43,7 @@ char *strsep(char **str, const char *sep);
 
 int strcmp(const char *, const char *);
 int strncmp(const char *, const char *, size_t);
+int strcasecmp(const char *, const char *);
 size_t strnlen(const char *s, size_t count);
 
 char *strdup(const char *s);

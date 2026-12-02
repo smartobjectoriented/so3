@@ -119,6 +119,13 @@ int strcmp(const char *s1, const char *s2)
 	return *(const unsigned char *) s1 - *(const unsigned char *) s2;
 }
 
+int strcasecmp(const char *s1, const char *s2)
+{
+	while (*s1 && (tolower(*s1) == tolower(*s2)))
+		s1++, s2++;
+	return tolower(*(const unsigned char *) s1) - tolower(*(const unsigned char *) s2);
+}
+
 /**
  * strncmp - Compare two length-limited strings
  * @cs: One string
