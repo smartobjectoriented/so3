@@ -246,6 +246,7 @@ pcb_t *new_process(void)
 	/* Initialize the completion used for managing running threads (helpful
          * for pthread_exit()) */
 	init_completion(&pcb->threads_active);
+	init_completion(&pcb->child_exit);
 
 	/* Default current working directory (overridden in duplicate_process()
 	 * for a fork()ed child). */
@@ -900,7 +901,7 @@ SYSCALL_DEFINE5(clone, unsigned long, flags, unsigned long, newsp, int *, parent
 
 void process_exit(int exit_status)
 {
-	pcb_t *pcb;
+	pcb_t *pcb, *child;
 	unsigned i;
 
 #ifdef CONFIG_ARCH_ARM32
@@ -933,6 +934,16 @@ void process_exit(int exit_status)
 
 	local_irq_disable();
 
+	/* The orphans go to the root process, whose shell reaps them. */
+	list_for_each_entry(child, &proc_list, list) {
+		if (child->parent == pcb) {
+			child->parent = root_process;
+
+			if (child->state == PROC_STATE_ZOMBIE)
+				complete(&root_process->child_exit);
+		}
+	}
+
 	/* Now, set the process state to zombie, before definitively die... */
 	pcb->state = PROC_STATE_ZOMBIE;
 
@@ -951,6 +962,8 @@ void process_exit(int exit_status)
 	sys_do_kill(pcb->parent->pid, SIGCHLD);
 
 #endif /* CONFIG_IPC_SIGNAL */
+
+	complete(&pcb->parent->child_exit);
 
 	/*
          * We are finished ... Properly terminate the process main thread, which
@@ -978,9 +991,9 @@ SYSCALL_DEFINE0(getpid)
 /*
  * Waitpid implementation via wait4 - sys_do_wait4() does the following operations:
  * - Suspend the current process until the child process finished its execution
- * (exit()) If the pid argument is -1, waitpid() looks for a possible terminated
- * process and performs the operation. If no process is finished (in zombie
- * state), waitpid() will return 0 (if pid argument is -1).
+ * (exit()). If the pid argument is -1 (or 0 or less, there are no process
+ * groups), it waits for any child of the caller, and fails with -ECHILD only
+ * when there is none left.
  * - Get the exit code from the child PCB
  * - Clean the PCB and page tables
  * - Return the pid if successful operation
@@ -991,14 +1004,30 @@ SYSCALL_DEFINE4(wait4, int, pid, uint32_t *, wstatus, uint32_t, options, void *,
 {
 	pcb_t *child;
 	unsigned long flags;
+	bool interrupted = false;
 
 	flags = local_irq_save();
 
-	if (pid == -1) {
-		child = find_proc_zombie_to_clean(current()->pcb);
-		if (!child) {
+	if (pid <= 0) {
+		while (!(child = find_proc_zombie_to_clean(current()->pcb))) {
+			if (!find_proc_by_parent(current()->pcb)) {
+				local_irq_restore(flags);
+				return -ECHILD;
+			}
+
+			if (options & WNOHANG) {
+				local_irq_restore(flags);
+				return 0;
+			}
+
+			if (interrupted) {
+				local_irq_restore(flags);
+				return -EINTR;
+			}
+
 			local_irq_restore(flags);
-			return -ECHILD;
+			interrupted = (wait_for_completion_interruptible(&current()->pcb->child_exit) < 0);
+			flags = local_irq_save();
 		}
 		pid = child->pid;
 	} else {
@@ -1037,13 +1066,8 @@ SYSCALL_DEFINE4(wait4, int, pid, uint32_t *, wstatus, uint32_t, options, void *,
 	if (wstatus)
 		*wstatus = child->exit_status;
 
-	/*
-	 * SO3 approach consists in avoiding having orphan process.
-	 * The process will be removed from the system definitively only
-	 * if it has no children.
-	 */
-	if (!find_proc_by_parent(child))
-		remove_proc(child);
+	/* Its own children went to the root process when it exited. */
+	remove_proc(child);
 
 	local_irq_restore(flags);
 
