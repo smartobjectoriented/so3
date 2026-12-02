@@ -562,6 +562,19 @@ static off_t fat_lseek(int fd, off_t off, int whence)
 	FRESULT ret;
 	uint32_t eof, cur;
 
+	if (!ptrent)
+		return -EBADF;
+
+	/* A directory can only be rewound (rewinddir()). */
+
+	if (ptrent->tentry == TYPE_FOLDER) {
+		if ((whence != SEEK_SET) || (off != 0))
+			return -EINVAL;
+
+		ret = f_rewinddir(&ptrent->entry.dir.dir_ctx);
+		return ret ? -fresult_to_errno(ret) : 0;
+	}
+
 	/* Get the size of the file (eof) */
 	eof = ptrent->entry.file.obj.objsize;
 
