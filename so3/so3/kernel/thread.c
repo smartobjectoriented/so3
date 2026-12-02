@@ -223,6 +223,17 @@ int get_kernel_stack_slot(void)
 	return -1;
 }
 
+bool kernel_stack_slot_available(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < CONFIG_MAX_THREADS; i++)
+		if (!kernel_stack_slot[i])
+			return true;
+
+	return false;
+}
+
 /* Free a kernel stack slot. */
 void free_kernel_stack_slot(int slotID)
 {
@@ -401,16 +412,25 @@ void set_thread_registers(tcb_t *thread, cpu_regs_t *regs)
  *
  * @param args Aguments to create the thread
  *
- * @return TCB of the newly created thread.
+ * @return TCB of the newly created thread, or NULL when all the kernel stacks
+ * are in use.
  */
 tcb_t *thread_create(clone_args_t *args)
 {
 	tcb_t *tcb;
 	unsigned long flags;
+	int slotID;
 
 	BUG_ON(boot_stage < BOOT_STAGE_SCHED);
 
 	flags = local_irq_save();
+
+	/* Init the thread kernel stack (svc mode) for both kernel and user thread. */
+	slotID = get_kernel_stack_slot();
+	if (slotID < 0) {
+		local_irq_restore(flags);
+		return NULL;
+	}
 
 	tcb = (tcb_t *) calloc(1, sizeof(tcb_t));
 
@@ -441,13 +461,7 @@ tcb_t *thread_create(clone_args_t *args)
 	tcb->sig_mask = args->sig_mask;
 #endif
 
-	/* Init the thread kernel stack (svc mode) for both kernel and user thread. */
-	tcb->stack_slotID = get_kernel_stack_slot();
-
-	if (tcb->stack_slotID < 0) {
-		printk("Stack overflow: no available stack for a new thread\n");
-		kernel_panic();
-	}
+	tcb->stack_slotID = slotID;
 
 	/* Prepare registers for future restore in switch_context() */
 	arch_prepare_cpu_regs(tcb, args);
@@ -492,8 +506,15 @@ tcb_t *kernel_thread(th_fn_t start_routine, const char *name, void *arg, uint32_
 		.fn_arg = arg,
 		.prio = prio,
 	};
+	tcb_t *tcb;
 
-	return thread_create(&args);
+	tcb = thread_create(&args);
+	if (!tcb) {
+		printk("Stack overflow: no available stack for a new thread\n");
+		kernel_panic();
+	}
+
+	return tcb;
 }
 
 /**
@@ -501,7 +522,8 @@ tcb_t *kernel_thread(th_fn_t start_routine, const char *name, void *arg, uint32_
  *
  * @param args Aguments to create the user thread
  *
- * @return TCB of the newly created thread.
+ * @return TCB of the newly created thread, or NULL when all the kernel stacks
+ * are in use.
  */
 tcb_t *user_thread(clone_args_t *args)
 {
@@ -510,6 +532,8 @@ tcb_t *user_thread(clone_args_t *args)
 	args->prio = (args->flags & CLONE_THREAD) ? args->pcb->main_thread->prio : 0;
 
 	tcb = thread_create(args);
+	if (!tcb)
+		return NULL;
 
 	if (args->flags & CLONE_THREAD) {
 		/* Insert the newly thread to the thread list of this process */

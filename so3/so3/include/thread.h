@@ -157,6 +157,7 @@ SYSCALL_DECLARE(set_tid_address, int *tidptr);
 
 tcb_t *kernel_thread(th_fn_t start_routine, const char *name, void *arg, uint32_t prio);
 tcb_t *user_thread(clone_args_t *args);
+bool kernel_stack_slot_available(void);
 
 int thread_join(tcb_t *tcb);
 void thread_exit(int exit_status);
