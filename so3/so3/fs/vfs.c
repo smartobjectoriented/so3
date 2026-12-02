@@ -1124,6 +1124,30 @@ SYSCALL_DEFINE2(getcwd, char *, buf, size_t, size)
 	return (long) len;
 }
 
+/*
+ * Tell whether a FAT file or directory is open under this resolved path.
+ * FatFs frees an object's clusters as soon as it is removed (FF_FS_LOCK is
+ * off), so a removal under an open fd would leave it on freed clusters.
+ * FAT names are case-insensitive.
+ */
+
+static bool vfs_path_is_open(const char *path)
+{
+	int gfd;
+
+	ASSERT(mutex_is_locked(&vfs_lock));
+
+	for (gfd = 0; gfd < MAX_FDS; gfd++) {
+		if (!open_fds[gfd] || !open_fds[gfd]->filename || (open_fds[gfd]->fops != registered_fs_ops[FS_FAT]))
+			continue;
+
+		if (!strcasecmp(open_fds[gfd]->filename, path))
+			return true;
+	}
+
+	return false;
+}
+
 /* Resolve path then dispatch a path-based FAT operation (mkdir / unlink). */
 static long do_fs_path_op(const char *path, int (*op)(int, void *))
 {
@@ -1165,6 +1189,7 @@ SYSCALL_DEFINE3(mkdirat, int, dirfd, const char *, path, mode_t, mode)
  */
 SYSCALL_DEFINE3(unlinkat, int, dirfd, const char *, path, int, flags)
 {
+	char resolved[VFS_PATH_MAX];
 	struct stat st;
 	long ret;
 
@@ -1190,22 +1215,83 @@ SYSCALL_DEFINE3(unlinkat, int, dirfd, const char *, path, int, flags)
 		return -EISDIR;
 	}
 
-	return do_fs_path_op(path, registered_fs_ops[FS_FAT]->unlink);
+	if (!vfs_resolve_path(path, resolved, sizeof(resolved)))
+		return -ENOENT;
+
+	mutex_lock(&vfs_lock);
+
+	if (vfs_path_is_open(resolved))
+		ret = -EBUSY;
+	else
+		ret = registered_fs_ops[FS_FAT]->unlink(-1, resolved);
+
+	mutex_unlock(&vfs_lock);
+
+	return ret;
 }
 
-/* Resolve both paths and rename old -> new on the backing filesystem. */
+/*
+ * Resolve both paths and rename old -> new on the backing filesystem. As
+ * POSIX requires, an existing new path is replaced: FatFs refuses to rename
+ * onto an existing name, so it is removed first. FAT has no way to do both
+ * in one step, so the replacement is not atomic.
+ */
+
 static long do_rename(const char *oldpath, const char *newpath)
 {
 	char rold[VFS_PATH_MAX], rnew[VFS_PATH_MAX];
+	struct stat st_old, st_new;
 	long ret;
 
-	if (!registered_fs_ops[FS_FAT] || !registered_fs_ops[FS_FAT]->rename)
+	if (!registered_fs_ops[FS_FAT] || !registered_fs_ops[FS_FAT]->rename || !registered_fs_ops[FS_FAT]->unlink)
 		return -ENOSYS;
 	if (!vfs_resolve_path(oldpath, rold, sizeof(rold)) || !vfs_resolve_path(newpath, rnew, sizeof(rnew)))
 		return -ENOENT;
 
 	mutex_lock(&vfs_lock);
+
+	ret = do_stat(rold, &st_old);
+	if (ret < 0)
+		goto out;
+
+	/* An open object must keep its directory entry, see vfs_path_is_open(). */
+
+	if (vfs_path_is_open(rold)) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	/* The same name in another case is the same FAT object: plain rename. */
+
+	if (strcasecmp(rold, rnew) && !do_stat(rnew, &st_new)) {
+		if (S_ISDIR(st_new.st_mode) && !S_ISDIR(st_old.st_mode)) {
+			ret = -EISDIR;
+			goto out;
+		}
+
+		if (!S_ISDIR(st_new.st_mode) && S_ISDIR(st_old.st_mode)) {
+			ret = -ENOTDIR;
+			goto out;
+		}
+
+		if (vfs_path_is_open(rnew)) {
+			ret = -EBUSY;
+			goto out;
+		}
+
+		/* f_unlink() refuses a non-empty directory. */
+
+		ret = registered_fs_ops[FS_FAT]->unlink(-1, rnew);
+		if (ret < 0) {
+			if (S_ISDIR(st_new.st_mode))
+				ret = -ENOTEMPTY;
+			goto out;
+		}
+	}
+
 	ret = registered_fs_ops[FS_FAT]->rename(rold, rnew);
+
+out:
 	mutex_unlock(&vfs_lock);
 
 	return ret;
