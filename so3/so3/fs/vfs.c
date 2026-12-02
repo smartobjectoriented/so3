@@ -1087,18 +1087,20 @@ SYSCALL_DEFINE4(newfstatat, int, fd, const char *, path, struct stat *, st, int,
 SYSCALL_DEFINE1(chdir, const char *, path)
 {
 	char resolved[VFS_PATH_MAX];
-	int fd;
+	struct stat st;
+	int ret;
 
 	if (!vfs_resolve_path(path, resolved, sizeof(resolved)))
 		return -ENAMETOOLONG;
 
-	/* Root always exists; otherwise confirm the target is a directory by
-	 * opening it (f_opendir fails on files / missing paths). */
+	/* Root always exists; otherwise the target must be a directory. */
+
 	if (strcmp(resolved, "/") != 0) {
-		fd = sys_do_open(resolved, O_DIRECTORY, 0);
-		if (fd < 0)
-			return -ENOENT;
-		sys_do_close(fd);
+		ret = do_stat(resolved, &st);
+		if (ret < 0)
+			return ret;
+		if (!S_ISDIR(st.st_mode))
+			return -ENOTDIR;
 	}
 
 	strcpy(current()->pcb->cwd, resolved);
