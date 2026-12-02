@@ -827,6 +827,12 @@ static long do_clone(clone_args_t *args)
 			goto error;
 		}
 
+		/* Checked before anything is duplicated: the child's main thread needs a kernel stack. */
+		if (!kernel_stack_slot_available()) {
+			ret = -EAGAIN;
+			goto error;
+		}
+
 		/* Duplicate the elements of the parent process into the child */
 		new_pcb = duplicate_process(current_pcb);
 
@@ -850,6 +856,11 @@ static long do_clone(clone_args_t *args)
 #endif
 
 	new_tcb = user_thread(args);
+	if (!new_tcb) {
+		BUG_ON(!(args->flags & CLONE_THREAD));
+		ret = -EAGAIN;
+		goto error;
+	}
 
 	/* Child thread will return in ret_from_fork and so only parent thread reachs this */
 	ret = new_tcb->tid;
