@@ -892,11 +892,13 @@ SYSCALL_DEFINE5(clone, unsigned long, flags, unsigned long, newsp, int *, parent
 }
 
 /*
- * Terminates a process.
+ * Terminates the current process.
  * All allocated resources should be released except its PCB which still
- * contains the exit code.
+ * contains the exit status, in the wait4() format: the exit code in bits 8-15,
+ * or the number of the signal which killed the process.
  */
-SYSCALL_DEFINE1(exit_group, int, exit_status)
+
+void process_exit(int exit_status)
 {
 	pcb_t *pcb;
 	unsigned i;
@@ -956,6 +958,11 @@ SYSCALL_DEFINE1(exit_group, int, exit_status)
          */
 
 	thread_exit(0);
+}
+
+SYSCALL_DEFINE1(exit_group, int, exit_status)
+{
+	process_exit((exit_status & 0xff) << 8);
 
 	return 0;
 }
@@ -1026,13 +1033,9 @@ SYSCALL_DEFINE4(wait4, int, pid, uint32_t *, wstatus, uint32_t, options, void *,
 	/* Free the page tables used for this process */
 	reset_root_pgtable(child->pgtable, true);
 
-	/*
-	 * Get the exit code left in the PCB by the child: bits 0-6 clear for
-	 * WIFEXITED, the code in bits 8-15 for WEXITSTATUS.
-	 */
-
+	/* The child left its status in the PCB, already in the wait4() format. */
 	if (wstatus)
-		*wstatus = (child->exit_status & 0xff) << 8;
+		*wstatus = child->exit_status;
 
 	/*
 	 * SO3 approach consists in avoiding having orphan process.

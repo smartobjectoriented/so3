@@ -21,6 +21,8 @@
 #include <schedule.h>
 #include <timer.h>
 #include <softirq.h>
+#include <signal.h>
+#include <errno.h>
 
 #include <device/irq.h>
 
@@ -68,10 +70,16 @@ void delay_handler(void *arg)
 	}
 }
 
-static void __sleep(u64 ns)
+/*
+ * Sleep for <ns>. An interruptible sleep ends early when a signal arrives and
+ * returns the time it had left; otherwise the return value is 0.
+ */
+
+static u64 __sleep(u64 ns, bool interruptible)
 {
 	struct timer __timer;
 	unsigned long flags;
+	u64 now, left = 0;
 
 	flags = local_irq_save();
 
@@ -82,8 +90,10 @@ static void __sleep(u64 ns)
 	set_timer(&__timer, current()->timeout);
 
 	/* Put the thread in waiting state *only* if the timer still makes sense. */
-	if (__timer.status == TIMER_STATUS_in_list) {
+	if ((__timer.status == TIMER_STATUS_in_list) && !(interruptible && signal_pending(current()))) {
+		current()->interruptible = interruptible;
 		waiting();
+		current()->interruptible = false;
 
 		/* We are resumed, but not necessarly by the timer handler (in case of a semaphore timeout based synchronization
 		 * mechanism, we might get the lock *before* the timeout.
@@ -102,7 +112,15 @@ static void __sleep(u64 ns)
 		thread_exit(0);
 	}
 
+	if (interruptible) {
+		now = NOW();
+		if (now < __timer.expires)
+			left = __timer.expires - now;
+	}
+
 	local_irq_restore(flags);
+
+	return left;
 }
 
 /*
@@ -110,7 +128,7 @@ static void __sleep(u64 ns)
  */
 void msleep(uint32_t ms)
 {
-	__sleep(MILLISECS(ms));
+	__sleep(MILLISECS(ms), false);
 }
 
 /*
@@ -118,16 +136,29 @@ void msleep(uint32_t ms)
  */
 void usleep(u64 us)
 {
-	__sleep(MICROSECS(us));
+	__sleep(MICROSECS(us), false);
 }
 
 void sleep(u64 ns)
 {
-	__sleep(ns);
+	__sleep(ns, false);
 }
 
 SYSCALL_DEFINE2(nanosleep, const struct long_timespec *, req, struct long_timespec *, rem)
 {
-	__sleep(SECONDS(req->tv_sec) + req->tv_nsec);
-	return 0;
+	u64 left;
+
+	if ((req->tv_sec < 0) || (req->tv_nsec < 0) || (req->tv_nsec >= NSECS))
+		return -EINVAL;
+
+	left = __sleep(SECONDS(req->tv_sec) + req->tv_nsec, true);
+	if (!left)
+		return 0;
+
+	if (rem) {
+		rem->tv_sec = left / NSECS;
+		rem->tv_nsec = left % NSECS;
+	}
+
+	return -EINTR;
 }

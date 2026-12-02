@@ -52,6 +52,41 @@ SYSCALL_DEFINE0(rt_sigreturn)
 	return sys_do_sigreturn();
 }
 
+/*
+ * Default actions. Without job control, the stop signals are ignored like
+ * SIGCHLD, SIGCONT, SIGURG and SIGWINCH; every other signal terminates.
+ */
+
+static bool sig_default_ignored(int sig)
+{
+	switch (sig) {
+	case SIGCHLD:
+	case SIGCONT:
+	case SIGURG:
+	case SIGWINCH:
+	case SIGSTOP:
+	case SIGTSTP:
+	case SIGTTIN:
+	case SIGTTOU:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool sig_fatal(pcb_t *pcb, int sig)
+{
+	return (sig == SIGKILL) || ((pcb->sa[sig].sa_handler == SIG_DFL) && !sig_default_ignored(sig));
+}
+
+static bool sig_ignored(pcb_t *pcb, int sig)
+{
+	if ((sig == SIGKILL) || (sig == SIGSTOP))
+		return false;
+
+	return (pcb->sa[sig].sa_handler == SIG_IGN) || ((pcb->sa[sig].sa_handler == SIG_DFL) && sig_default_ignored(sig));
+}
+
 /**
  * Checks if signals were set and executes their handlers if so.
  */
@@ -95,8 +130,7 @@ __sigaction_t *sig_check(void)
 			 * i.e. Ctrl-C would appear to do nothing. Defer such signals
 			 * to the main thread by leaving them pending; the main thread
 			 * will act on its next return to user space. */
-			if ((current()->pcb->sa[sig_nr].sa_handler == SIG_DFL) &&
-			    ((sig_nr == SIGINT) || (sig_nr == SIGTERM) || (sig_nr == SIGKILL))) {
+			if (sig_fatal(current()->pcb, sig_nr)) {
 				if (current() != current()->pcb->main_thread)
 					continue; /* keep signal->sigmap bit set for the main thread */
 			}
@@ -104,16 +138,12 @@ __sigaction_t *sig_check(void)
 			/* Reset pending state of the handled signal. */
 			signal->sigmap[i] &= ~(1UL << bit_pos);
 
-			/* Check if a handler was specified for this signal */
-			if (current()->pcb->sa[sig_nr].sa_handler == SIG_DFL) {
-				/* Default handler to terminate an application */
-				if ((sig_nr == SIGINT) || (sig_nr == SIGTERM) || (sig_nr == SIGKILL))
-					sys_do_exit_group(0);
+			/* The parent's wait4() sees the process killed by this signal. */
+			if (sig_fatal(current()->pcb, sig_nr))
+				process_exit(sig_nr);
 
-				continue;
-			}
-
-			if (current()->pcb->sa[sig_nr].sa_handler != SIG_IGN) {
+			if ((current()->pcb->sa[sig_nr].sa_handler != SIG_DFL) &&
+			    (current()->pcb->sa[sig_nr].sa_handler != SIG_IGN)) {
 				/* User set handler, let return in it */
 				current()->pcb->__sa[sig_nr].sa = &current()->pcb->sa[sig_nr];
 				current()->pcb->__sa[sig_nr].signum = sig_nr;
@@ -161,18 +191,16 @@ SYSCALL_DEFINE4(rt_sigaction, int, signum, const sigaction_t *, action, sigactio
 		return -EINVAL;
 	}
 
-	if (signum < 0 || signum >= _NSIG) {
+	if (signum <= 0 || signum >= _NSIG) {
 		LOG_ERROR("signum not valid!\n");
-		return -EINVAL;
-	}
-
-	if ((signum == SIGKILL) || (signum == SIGTERM)) {
-		LOG_ERROR("SIGKILL and SIGTERM can't be modified!\n");
 		return -EINVAL;
 	}
 
 	if (old_action != NULL)
 		*old_action = current()->pcb->sa[signum];
+
+	if (action && ((signum == SIGKILL) || (signum == SIGSTOP)))
+		return -EINVAL;
 
 	/* Copy action into the process sigaction_t array */
 	if (action)
@@ -213,9 +241,9 @@ SYSCALL_DEFINE4(rt_sigprocmask, int, how, const sigset_t *, set, sigset_t *, old
 			return -EINVAL;
 		}
 
-		/* Ensure SIGKILL and SIGTERM are still active */
+		/* SIGKILL and SIGSTOP cannot be blocked */
 		current()->sig_mask.sigmap[(SIGKILL - 1) / _NSIG_BPE] &= ~(1UL << ((SIGKILL - 1) % _NSIG_BPE));
-		current()->sig_mask.sigmap[(SIGTERM - 1) / _NSIG_BPE] &= ~(1UL << ((SIGTERM - 1) % _NSIG_BPE));
+		current()->sig_mask.sigmap[(SIGSTOP - 1) / _NSIG_BPE] &= ~(1UL << ((SIGSTOP - 1) % _NSIG_BPE));
 	}
 
 	return 0;
@@ -224,13 +252,25 @@ SYSCALL_DEFINE4(rt_sigprocmask, int, how, const sigset_t *, set, sigset_t *, old
 bool signal_pending(struct tcb *tcb)
 {
 	size_t i;
+	int sig;
+	unsigned long pending;
 
 	if ((tcb == NULL) || (tcb->pcb == NULL))
 		return false;
 
-	for (i = 0; i < _NSIG_NB_ENTRY; i++)
-		if (tcb->pcb->sigset_map.sigmap[i] & ~tcb->sig_mask.sigmap[i])
-			return true;
+	for (i = 0; i < _NSIG_NB_ENTRY; i++) {
+		pending = tcb->pcb->sigset_map.sigmap[i] & ~tcb->sig_mask.sigmap[i];
+
+		while (pending) {
+			sig = find_first_bit(&pending, _NSIG_BPE);
+			pending &= ~(1UL << sig);
+			sig += i * _NSIG_BPE + 1;
+
+			/* A fatal signal is left to the main thread (see sig_check()). */
+			if ((tcb == tcb->pcb->main_thread) || !sig_fatal(tcb->pcb, sig))
+				return true;
+		}
+	}
 
 	return false;
 }
@@ -286,7 +326,8 @@ SYSCALL_DEFINE2(kill, int, pid, int, sig)
 	 * the process exists: it has no bit, and (sig - 1) would shift by -1.
 	 */
 
-	if (sig && (proc->state != PROC_STATE_ZOMBIE)) {
+	/* An ignored signal is discarded, so it never interrupts a wait. */
+	if (sig && (proc->state != PROC_STATE_ZOMBIE) && !sig_ignored(proc, sig)) {
 		/* Set the corresponding bit in the pcb signals bitmap */
 		proc->sigset_map.sigmap[(sig - 1) / _NSIG_BPE] |= 1UL << (sig - 1) % _NSIG_BPE;
 
