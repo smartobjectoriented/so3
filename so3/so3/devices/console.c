@@ -17,7 +17,11 @@
  */
 
 #include <termios.h>
+#include <errno.h>
 #include <device/serial.h>
+
+#define CTRL_C 3
+#define CTRL_D 4
 
 /* Default termios flags that will be used by the console. */
 static termios_t termios = {
@@ -77,19 +81,33 @@ static int console_getc(int fd, void *buffer, int count)
 			c = console_get_next_c();
 
 			/* ETX (Ctrl-C, signalled by the serial IRQ while reading):
-			 * discard whatever was typed and return an empty line, so the
-			 * reader (e.g. the shell) reprints its prompt. The IRQ has
-			 * already echoed "^C\n". */
-			if (c == 3) {
+			 * discard whatever was typed. A reader sent SIGINT is
+			 * interrupted; the top shell gets an empty line and reprints
+			 * its prompt. The IRQ has already echoed "^C\n". */
+			if (c == CTRL_C) {
+				if (serial_intr_signalled) {
+					serial_intr_signalled = false;
+					return -EINTR;
+				}
+
 				total = 0;
 				c_buf[total++] = '\n';
 				break;
 			}
 
+			/* EOF: the line typed so far without a newline, 0 on an empty line. */
+			if (c == CTRL_D)
+				break;
+
 			icanon_handle_char(fd, c, c_buf, &total);
 		} while (c != '\n' && total < count);
 	} else {
 		*c_buf = console_get_next_c();
+		if ((*c_buf == CTRL_C) && serial_intr_signalled) {
+			serial_intr_signalled = false;
+			return -EINTR;
+		}
+
 		total = 1;
 	}
 

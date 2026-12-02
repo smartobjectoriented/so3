@@ -49,6 +49,7 @@ extern serial_ops_t serial_ops;
  * cancel the current line (the blocked reader returns an empty line). See
  * the serial IRQ (pl011.c) and console_getc (console.c). */
 extern volatile bool serial_intr;
+extern volatile bool serial_intr_signalled;
 
 struct winsize {
 	unsigned short ws_row; /* rows, in characters */
@@ -68,6 +69,7 @@ int ll_serial_write(char *str, int len);
 
 void serial_init(void);
 void serial_cleanup(void);
+void serial_ctrl_c(void);
 
 void enable_uart_irq(void);
 void disable_uart_irq(void);

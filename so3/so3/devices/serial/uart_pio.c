@@ -114,16 +114,8 @@ static void uart_rx_char(char c)
 		uart_put_byte('C');
 		uart_put_byte('\n');
 
-#ifdef CONFIG_IPC_SIGNAL
-		if (mutex_is_locked(&read_lock)) {
-			serial_intr = true;
-		} else {
-			pcb_t *target = fg_pcb ? fg_pcb : current()->pcb;
+		serial_ctrl_c();
 
-			if (target != NULL)
-				sys_do_kill(target->pid, SIGINT);
-		}
-#endif
 		return;
 	}
 

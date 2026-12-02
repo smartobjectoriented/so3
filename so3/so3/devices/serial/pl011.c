@@ -125,26 +125,7 @@ static irq_return_t pl011_int(int irq, void *dummy)
 					pl011_put_byte('\n');
 					prod--; /* Already sent out to the serial interface */
 
-#ifdef CONFIG_IPC_SIGNAL
-					if (mutex_is_locked(&read_lock)) {
-						/* A thread (e.g. the shell) is blocked reading the
-						 * console: cancel its current line so it returns an
-						 * empty line and reprints its prompt, rather than
-						 * killing it. */
-						serial_intr = true;
-					} else {
-						/* No console read in progress -> a foreground app is
-						 * running. Deliver SIGINT to it. Use fg_pcb (the
-						 * shell's foreground job), NOT current(): in IRQ
-						 * context current() is just the thread running when
-						 * the key arrived (usually the idle thread, since the
-						 * foreground app is typically asleep). Fall back to
-						 * current() if no foreground is tracked yet. */
-						pcb_t *target = fg_pcb ? fg_pcb : current()->pcb;
-						if (target != NULL)
-							sys_do_kill(target->pid, SIGINT);
-					}
-#endif
+					serial_ctrl_c();
 				}
 
 				prod = (prod + 1) % SERIAL_BUFFER_SIZE;
