@@ -1329,7 +1329,7 @@ SYSCALL_DEFINE3(lseek, int, fd, off_t, off, int, whence)
 	}
 
 	if (open_fds[gfd]->fops->lseek)
-		rc = open_fds[gfd]->fops->lseek(fd, off, whence);
+		rc = open_fds[gfd]->fops->lseek(gfd, off, whence);
 	else
 		rc = 0; /* Nothing if no specific callback found. */
 
