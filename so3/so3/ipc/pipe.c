@@ -22,8 +22,10 @@
 #include <list.h>
 #include <log.h>
 #include <pipe.h>
+#include <process.h>
 #include <vfs.h>
 #include <schedule.h>
+#include <signal.h>
 #include <string.h>
 
 /*
@@ -60,6 +62,8 @@ bool pipe_empty(pipe_desc_t *pd)
  * @suspend tells if the thread must be suspended if there is no data (actually,
  * it may be the case that the thread has already consumed some bytes, in this case
  * it will proceed with the available bytes).
+ * Returns 0 when there is nothing to read, which is end of file once the
+ * writer is gone.
  * The pd->lock mutex is hold by the calling function.
  */
 static int pipe_read_byte(int gfd, char *value, bool suspend)
@@ -75,9 +79,6 @@ static int pipe_read_byte(int gfd, char *value, bool suspend)
 
 		/* Re-acquiring the lock before proceeding. */
 		mutex_lock(&pd->lock);
-
-		if (pipe_empty(pd) && (otherend(gfd) == -1))
-			return -1;
 	}
 
 	if (pipe_empty(pd))
@@ -104,21 +105,10 @@ static int pipe_read(int gfd, void *buffer, int count)
 
 	mutex_lock(&pd->lock);
 
-	if ((otherend(gfd) == -1) && pipe_empty(pd)) {
-		/* No writers left, error */
-		mutex_unlock(&pd->lock);
-		return -EPIPE;
-	}
-
 	first = true;
 	pos = 0;
 	do {
 		ret = pipe_read_byte(gfd, (char *) buffer + pos, first);
-
-		if (ret < 0) {
-			mutex_unlock(&pd->lock);
-			return -EPIPE;
-		}
 
 		first = false;
 
@@ -149,7 +139,9 @@ static int pipe_write_byte(pipe_desc_t *pd, int gfd, char value)
 	 */
 
 	while (pipe_full(pd) && (otherend(gfd) != -1)) {
-		/* FIXME : timeout  ?*/
+		/* Let a reader asleep on an empty pipe drain what is already written. */
+		complete(&pd->wait_for_writer);
+
 		mutex_unlock(&pd->lock);
 
 		wait_for_completion(&pd->wait_for_reader);
@@ -181,18 +173,16 @@ static int pipe_write(int gfd, const void *buffer, int count)
 
 	mutex_lock(&pd->lock);
 
-	if ((otherend(gfd) == -1) && pipe_full(pd)) {
-		/* No readers left, error no space left */
+	/* Nobody can ever read what would be written now. */
+	if (otherend(gfd) == -1) {
 		mutex_unlock(&pd->lock);
-		return -EPIPE;
+		goto broken;
 	}
 
 	for (pos = 0; pos < count; pos++) {
 		ret = pipe_write_byte(pd, gfd, *((char *) buffer + pos));
-		if (ret < 0) {
-			mutex_unlock(&pd->lock);
-			return -EPIPE;
-		}
+		if (ret < 0)
+			break;
 	}
 
 	/* Waking up sleeping threads */
@@ -200,7 +190,15 @@ static int pipe_write(int gfd, const void *buffer, int count)
 
 	mutex_unlock(&pd->lock);
 
-	return pos; /* Effective number of written bytes */
+	/* A reader gone in the middle of the write leaves a short count. */
+	if (pos)
+		return pos; /* Effective number of written bytes */
+
+broken:
+#ifdef CONFIG_IPC_SIGNAL
+	sys_do_kill(current()->pcb->pid, SIGPIPE);
+#endif
+	return -EPIPE;
 }
 
 /* 
