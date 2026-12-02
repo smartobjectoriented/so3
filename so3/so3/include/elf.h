@@ -57,7 +57,7 @@ typedef Elf64_Off elf_addr_t;
 
 typedef struct elf_img_info elf_img_info_t;
 
-uint8_t *elf_load_buffer(const char *filename);
+int elf_load_buffer(const char *filename, void **buffer);
 
 void elf_load_sections(elf_img_info_t *elf_img_info);
 void elf_load_segments(elf_img_info_t *elf_img_info);

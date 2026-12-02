@@ -55,6 +55,16 @@ typedef struct {
 	char arg_env[PAGE_SIZE];
 } args_env_t;
 
+/*
+ * post_setup_image() lays out, in the single arguments page: argc, the argv
+ * and envp arrays with their NULL terminators, the auxiliary vector, then
+ * the strings. This is the room taken before the strings.
+ */
+
+#define ARGS_AUXV_ENTRIES 9
+#define ARGS_HEADER_SIZE(argc, envc) \
+	(sizeof(long) + ((argc) + 1 + (envc) + 1) * sizeof(char *) + ARGS_AUXV_ENTRIES * 2 * sizeof(elf_addr_t))
+
 static char *proc_state_strings[5] = {
 	[PROC_STATE_NEW] = "NEW",	  [PROC_STATE_READY] = "READY",	  [PROC_STATE_RUNNING] = "RUNNING",
 	[PROC_STATE_WAITING] = "WAITING", [PROC_STATE_ZOMBIE] = "ZOMBIE",
@@ -407,78 +417,76 @@ static void release_proc_pages(pcb_t *pcb)
 	}
 }
 
-/*
- * Set up the arguments and environment variables for the current process
- * (current()->pcb)
- */
-addr_t preserve_args_and_env(int argc, char **argv, char **envp)
+/* Append a string to the saved ones if it fits in the room left. */
+
+static int args_env_add(args_env_t *saved, const char *str, size_t room)
 {
-	size_t str_len;
-	args_env_t *saved;
-	int i;
+	size_t str_len = strlen(str) + 1;
 
-	if ((argc > 0) && (argv == NULL)) {
-		return -EINVAL;
-	}
+	if (saved->strings_size + str_len > room)
+		return -E2BIG;
 
-	/* Allocate kernel memory to preserve the args/env */
-	saved = malloc(sizeof(args_env_t));
-	BUG_ON(saved == NULL);
+	strcpy(&saved->arg_env[saved->strings_size], str);
+	saved->strings_size += str_len;
 
-	memset(saved->arg_env, 0, PAGE_SIZE);
-
-	saved->strings_size = 0;
-
-	/* Save args strings */
-	if (!argc) {
-		/* If no arguments, add one with process name */
-		saved->argc = 1;
-		strcpy(&saved->arg_env[saved->strings_size], current()->pcb->name);
-		saved->strings_size += strlen(current()->pcb->name) + 1;
-	} else {
-		/* Copy all arguments strings */
-		saved->argc = argc;
-		for (i = 0; i < argc; i++) {
-			str_len = strlen(argv[i]) + 1;
-
-			/* Ensure the newly copied string will not exceed the buffer size. */
-			if (saved->strings_size + str_len > PAGE_SIZE) {
-				LOG_CRITICAL("Not enougth memory allocated\n");
-
-				free(saved);
-				return -ENOMEM;
-			}
-
-			strcpy(&saved->arg_env[saved->strings_size], argv[i]);
-			saved->strings_size += str_len;
-		}
-	}
-
-	/* Save env strings and count how many there are */
-	saved->envc = 0;
-	if (envp) {
-		while (envp[saved->envc]) {
-			str_len = strlen(envp[saved->envc]) + 1;
-
-			/* Ensure the newly copied string will not exceed the buffer size. */
-			if (saved->strings_size + str_len > PAGE_SIZE) {
-				LOG_CRITICAL("Not enougth memory allocated\n");
-
-				free(saved);
-				return -ENOMEM;
-			}
-
-			strcpy(&saved->arg_env[saved->strings_size], envp[saved->envc]);
-			saved->strings_size += str_len;
-
-			saved->envc++;
-		}
-	}
-
-	return (addr_t) saved;
+	return 0;
 }
 
-void post_setup_image(args_env_t *args_env, elf_img_info_t *elf_img_info)
+/*
+ * Copy the arguments and environment of execve() into kernel memory, before
+ * the calling image (where they live) is released. Fails with -E2BIG when
+ * they would not fit in the arguments page, while the caller is intact.
+ * Without arguments, argv[0] is the file name.
+ */
+
+static int preserve_args_and_env(const char *filename, int argc, char **argv, char **envp, args_env_t **args_env)
+{
+	args_env_t *saved;
+	size_t header, room;
+	int i, ret = 0;
+
+	saved = malloc(sizeof(args_env_t));
+	if (!saved)
+		return -ENOMEM;
+
+	memset(saved->arg_env, 0, PAGE_SIZE);
+	saved->strings_size = 0;
+
+	saved->argc = argc ? argc : 1;
+
+	saved->envc = 0;
+	if (envp)
+		while (envp[saved->envc])
+			saved->envc++;
+
+	header = ARGS_HEADER_SIZE(saved->argc, saved->envc);
+	if (header >= PAGE_SIZE) {
+		free(saved);
+		return -E2BIG;
+	}
+
+	room = PAGE_SIZE - header;
+
+	if (!argc)
+		ret = args_env_add(saved, filename, room);
+
+	for (i = 0; !ret && (i < argc); i++)
+		ret = args_env_add(saved, argv[i], room);
+
+	for (i = 0; !ret && (i < saved->envc); i++)
+		ret = args_env_add(saved, envp[i], room);
+
+	if (ret) {
+		free(saved);
+		return ret;
+	}
+
+	*args_env = saved;
+
+	return 0;
+}
+
+static void post_setup_image(args_env_t *args_env, elf_img_info_t *elf_img_info)
 {
 	char **argv_p_base;
 	char *str_p;
@@ -539,7 +547,7 @@ void post_setup_image(args_env_t *args_env, elf_img_info_t *elf_img_info)
 	/* Strings will be put just after aux */
 	str_p = (char *) aux_elf;
 
-	/* Ensure that the strings will not overflow */
+	/* preserve_args_and_env() made sure they fit. */
 	BUG_ON(args_env->strings_size + ((addr_t) str_p - (addr_t) args_base) > PAGE_SIZE);
 
 	memcpy(str_p, args_env->arg_env, args_env->strings_size);
@@ -562,28 +570,16 @@ void post_setup_image(args_env_t *args_env, elf_img_info_t *elf_img_info)
 }
 
 /*
- * Set up the PCB fields related to the binary image to be loaded.
+ * Set up the PCB fields related to the binary image to be loaded, and place
+ * the preserved arguments in the new image. Nothing can fail from here: the
+ * calling image is released.
  */
-int setup_proc_image_replace(elf_img_info_t *elf_img_info, pcb_t *pcb, int argc, char **argv, char **envp)
+
+static void setup_proc_image_replace(elf_img_info_t *elf_img_info, pcb_t *pcb, args_env_t *args_env)
 {
 	uint32_t page_count;
-	addr_t ret;
-	args_env_t *__args_env;
 
 	/* FIXME: detect fragmented executable (error)? */
-	/*
-         * Preserve the arguments issued from this configuration so that we
-         * can place them within their definitive place in the target image.
-         * Be careful to adjust the address of the string within the array; they
-         * need to refer the string within the dedicated arg/env page and no
-         * more at the original location.
-         */
-
-	ret = preserve_args_and_env(argc, argv, envp);
-	if (ret < 0)
-		return ret;
-
-	__args_env = (args_env_t *) ret;
 
 	/* Reset the process stack and page count */
 	reset_process_stack(pcb);
@@ -644,10 +640,7 @@ int setup_proc_image_replace(elf_img_info_t *elf_img_info, pcb_t *pcb, int argc,
 	LOG_DEBUG("arguments mapped at 0x%08x (size: %d bytes)\n", arch_get_args_base(), PAGE_SIZE);
 
 	/* Prepare the arguments within the page reserved for this purpose. */
-	if (__args_env)
-		post_setup_image(__args_env, elf_img_info);
-
-	return 0;
+	post_setup_image(args_env, elf_img_info);
 }
 
 /* load sections from each loadable segment into the process' virtual pages */
@@ -683,6 +676,8 @@ void load_process(elf_img_info_t *elf_img_info)
 SYSCALL_DEFINE3(execve, const char *, filename, char **, argv, char **, envp)
 {
 	elf_img_info_t elf_img_info;
+	char name[PROC_NAME_LEN];
+	args_env_t *args_env;
 	pcb_t *pcb;
 	unsigned long flags;
 	th_fn_t start_routine;
@@ -697,19 +692,27 @@ SYSCALL_DEFINE3(execve, const char *, filename, char **, argv, char **, envp)
 	/* We do not support exec() from another thread than the main one */
 	ASSERT(current() == current()->pcb->main_thread);
 
+	/* Everything that can fail is done before the calling image is
+	 * released, so that execve() can still return to it. */
+
+	ret = preserve_args_and_env(filename, argc, argv, envp, &args_env);
+	if (ret < 0)
+		return ret;
+
+	strncpy(name, filename, PROC_NAME_LEN - 1);
+	name[PROC_NAME_LEN - 1] = '\0';
+
 	flags = local_irq_save();
 
 	/* Get the running process */
 	pcb = current()->pcb;
 
-	/* Keep the filename as process name */
-	strcpy(pcb->name, filename);
-
 	/* ELF parsing */
-	elf_img_info.file_buffer = elf_load_buffer(filename);
-	if (elf_img_info.file_buffer == NULL) {
+	ret = elf_load_buffer(filename, &elf_img_info.file_buffer);
+	if (ret < 0) {
 		local_irq_restore(flags);
-		return -ENOENT;
+		free(args_env);
+		return ret;
 	}
 
 	elf_load_sections(&elf_img_info);
@@ -720,9 +723,10 @@ SYSCALL_DEFINE3(execve, const char *, filename, char **, argv, char **, envp)
          * replace the binary image of the process. - Prepare the page frames
          * and mapped then in the virtual address space.
          */
-	ret = setup_proc_image_replace(&elf_img_info, pcb, argc, argv, envp);
-	if (ret < 0)
-		return ret;
+	setup_proc_image_replace(&elf_img_info, pcb, args_env);
+
+	/* Keep the filename as process name */
+	strcpy(pcb->name, name);
 
 	/* process execution */
 #warning do_exec() must be completed...
