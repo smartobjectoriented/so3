@@ -125,9 +125,7 @@ static char bcm283x_mu_get_byte(bool polling)
  * interrupt, so we loop on LSR rather than decoding IIR — that also sidesteps
  * the mini UART's muddled IIR documentation.
  *
- * Ctrl-C handling mirrors pl011_int(): if a thread holds read_lock it is
- * blocked reading the console (e.g. the shell), so we only cancel its line
- * instead of killing it; otherwise a foreground app is running and gets SIGINT.
+ * Ctrl-C is handled by serial_ctrl_c(), as on the PL011.
  */
 static irq_return_t bcm283x_mu_int(int irq, void *dummy)
 {
@@ -143,21 +141,8 @@ static irq_return_t bcm283x_mu_int(int irq, void *dummy)
 			bcm283x_mu_put_byte('C');
 			bcm283x_mu_put_byte('\n');
 
-#ifdef CONFIG_IPC_SIGNAL
-			if (mutex_is_locked(&read_lock)) {
-				serial_intr = true;
-			} else {
-				/* Use fg_pcb (the shell's foreground job), NOT
-				 * current(): in IRQ context current() is just the
-				 * thread running when the key arrived (usually the
-				 * idle thread, since the foreground app is typically
-				 * asleep). Fall back to current() if no foreground is
-				 * tracked yet. */
-				pcb_t *target = fg_pcb ? fg_pcb : current()->pcb;
-				if (target != NULL)
-					sys_do_kill(target->pid, SIGINT);
-			}
-#endif
+			serial_ctrl_c();
+
 			/* Already echoed above; keep it out of the ring. */
 			continue;
 		}

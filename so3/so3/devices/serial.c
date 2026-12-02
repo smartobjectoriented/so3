@@ -33,6 +33,7 @@ serial_ops_t serial_ops;
 mutex_t read_lock;
 tcb_t *tcb_owner;
 volatile bool serial_intr = false;
+volatile bool serial_intr_signalled = false;
 
 /* Outputs an ASCII string to console */
 int serial_putc(char c)
@@ -118,6 +119,35 @@ void send_qemu_halt(void)
 #endif
 
 /*
+ * Ctrl-C typed on the console, called from the UART interrupt. A console read
+ * in progress is cancelled, and SIGINT goes to its reader as well as to the
+ * foreground process the shell waits for. The root process (the top shell)
+ * only has its line cancelled: it must not die.
+ */
+
+void serial_ctrl_c(void)
+{
+#ifdef CONFIG_IPC_SIGNAL
+	/* fg_pcb, not current(): in IRQ context, current() is whatever thread was running. */
+	pcb_t *target = fg_pcb ? fg_pcb : current()->pcb;
+	bool reading = mutex_is_locked(&read_lock);
+	pcb_t *reader = reading ? tcb_owner->pcb : NULL;
+
+	if (reading) {
+		/* The read fails with -EINTR if its process does not ignore the signal. */
+		serial_intr_signalled = reader && reader->parent && (reader->sa[SIGINT].sa_handler != SIG_IGN);
+		serial_intr = true;
+	}
+
+	if (reader && reader->parent && (reader != target))
+		sys_do_kill(reader->pid, SIGINT);
+
+	if (target && (!reading || target->parent))
+		sys_do_kill(target->pid, SIGINT);
+#endif
+}
+
+/*
  * Release the lock if a process/thread is finishing during a read.
  */
 void serial_cleanup(void)
@@ -125,8 +155,13 @@ void serial_cleanup(void)
 	/* Check if the lock is owned by a thread which is currently terminated (via ctrl/c) or
 	 * killed. In this case only, and if the thread is locking the serial device, the lock must be released.
 	 */
-	if ((current() == tcb_owner) && mutex_is_locked(&read_lock))
+	if ((current() == tcb_owner) && mutex_is_locked(&read_lock)) {
+		/* A Ctrl-C which killed the reader is not for the next one. */
+		serial_intr = false;
+		serial_intr_signalled = false;
+
 		mutex_unlock(&read_lock);
+	}
 }
 
 /*
