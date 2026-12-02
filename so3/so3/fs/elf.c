@@ -27,36 +27,48 @@
 #include <string.h>
 #include <log.h>
 
-/* Load the file in a buffer allocated in the kernel heap */
-uint8_t *elf_load_buffer(const char *filename)
+/*
+ * Load an ELF file in a buffer allocated in the kernel heap. Returns 0, or
+ * -ENOENT if it cannot be opened, -ENOEXEC if it is not an ELF image.
+ */
+
+int elf_load_buffer(const char *filename, void **buffer)
 {
-	int fd;
-	uint8_t *buffer;
+	uint8_t *buf = NULL;
 	struct stat st;
+	int fd, ret;
 
-	/* open and read file */
 	fd = sys_do_open(filename, O_RDONLY, 0);
-
 	if (fd < 0)
-		return NULL;
+		return -ENOENT;
 
-	if (sys_do_newfstatat(AT_FDCWD, filename, &st, 0))
-		return NULL;
+	ret = sys_do_newfstatat(AT_FDCWD, filename, &st, 0);
+	if (ret)
+		goto out;
 
-	if (!st.st_size)
-		return NULL;
+	ret = -ENOEXEC;
+	if (st.st_size < (off_t) sizeof(((elf_img_info_t *) 0)->header[0]))
+		goto out;
 
-	buffer = malloc(st.st_size);
-	if (!buffer) {
+	buf = malloc(st.st_size);
+	if (!buf) {
 		printk("%s: failed to allocate memory\n", __func__);
-		return NULL;
+		ret = -ENOMEM;
+		goto out;
 	}
 
-	sys_do_read(fd, buffer, st.st_size);
+	if ((sys_do_read(fd, buf, st.st_size) != st.st_size) || memcmp(buf, ELFMAG, SELFMAG)) {
+		free(buf);
+		goto out;
+	}
 
+	*buffer = buf;
+	ret = 0;
+
+out:
 	sys_do_close(fd);
 
-	return buffer;
+	return ret;
 }
 
 /*
