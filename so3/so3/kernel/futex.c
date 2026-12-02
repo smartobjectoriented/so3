@@ -20,80 +20,175 @@
 #include <heap.h>
 #include <errno.h>
 #include <futex.h>
+#include <delay.h>
+#include <signal.h>
+
+/*
+ * A thread blocked on a futex. It records the futex it is queued on, since a
+ * requeue may move it to another one while it sleeps.
+ */
+
+typedef struct {
+	struct list_head list;
+	tcb_t *tcb;
+	futex_t *futex;
+} futex_waiter_t;
+
+static futex_t *futex_lookup(pcb_t *pcb, uint32_t *futex_w, bool create)
+{
+	futex_t *futex;
+
+	list_for_each_entry(futex, &pcb->futex, list)
+		if ((uintptr_t) futex_w == futex->key)
+			return futex;
+
+	if (!create)
+		return NULL;
+
+	futex = (futex_t *) calloc(1, sizeof(futex_t));
+	if (futex == NULL)
+		BUG();
+
+	futex->key = (uintptr_t) futex_w;
+
+	INIT_LIST_HEAD(&futex->f_element);
+	list_add_tail(&futex->list, &pcb->futex);
+
+	return futex;
+}
+
+/* The last waiter gone, so goes the futex. */
+
+static void futex_put(futex_t *futex)
+{
+	if (list_empty(&futex->f_element)) {
+		list_del(&futex->list);
+		free(futex);
+	}
+}
 
 /**
  * do_futex_wait - block on futex_w
  *
  * @param futex_w address of the futex word
  * @param val expected value of the futex word
- * @return 0 on success or error value
+ * @param utime relative timeout, or NULL to wait forever
+ * @return 0 when woken by FUTEX_WAKE, -EAGAIN, -ETIMEDOUT, -EINTR or -EINVAL
  */
-static int do_futex_wait(uint32_t *futex_w, uint32_t val, const struct timespec *utime)
+static int do_futex_wait(uint32_t *futex_w, uint32_t val, const struct long_timespec *utime)
 {
 	unsigned long flags;
 	pcb_t *pcb = current()->pcb;
-	struct list_head *pos;
-	futex_t *futex;
-	queue_thread_t f_element;
+	futex_waiter_t waiter;
+	struct timer timer;
+	u64 deadline = 0;
+	int ret = 0;
 
-	if (utime)
-		printk("[futex] utime parameter is not used in current implementation\n");
+	if (utime && ((utime->tv_sec < 0) || (utime->tv_nsec < 0) || (utime->tv_nsec >= NSECS)))
+		return -EINVAL;
 
-	flags = spin_lock_irqsave(&pcb->futex_lock);
+	flags = local_irq_save();
 
-	if (*futex_w != val) {
-		spin_unlock_irqrestore(&pcb->futex_lock, flags);
-		return -EAGAIN;
+	/*
+	 * Armed before queueing: set_timer() may run the softirqs, and a thread
+	 * scheduled out while queued would miss its FUTEX_WAKE.
+	 */
+
+	if (utime) {
+		deadline = NOW() + SECONDS(utime->tv_sec) + utime->tv_nsec;
+		init_timer(&timer, delay_handler, current(), smp_processor_id());
+		current()->timeout = deadline;
+		set_timer(&timer, deadline);
 	}
 
-	/* look if a futex_w already exists */
-	list_for_each(pos, &pcb->futex) {
-		futex = list_entry(pos, futex_t, list);
+	spin_lock(&pcb->futex_lock);
 
-		if ((uintptr_t) futex_w == futex->key)
-			break;
+	if (*futex_w != val)
+		ret = -EAGAIN;
+	else if (signal_pending(current()))
+		ret = -EINTR;
+	else if (utime && (timer.status != TIMER_STATUS_in_list))
+		ret = -ETIMEDOUT;
+
+	if (ret) {
+		spin_unlock(&pcb->futex_lock);
+		goto out;
 	}
 
-	if (list_is_head(pos, &pcb->futex)) {
-		/* no futex on futex_w */
-		futex = (futex_t *) calloc(1, sizeof(futex_t));
-		if (futex == NULL)
-			BUG();
+	waiter.tcb = current();
+	waiter.futex = futex_lookup(pcb, futex_w, true);
+	list_add_tail(&waiter.list, &waiter.futex->f_element);
 
-		futex->key = (uintptr_t) futex_w;
-
-		INIT_LIST_HEAD(&futex->f_element);
-		list_add_tail(&futex->list, &pcb->futex);
-	}
-
-	f_element.tcb = current();
-
-	list_add_tail(&f_element.list, &futex->f_element);
-
-	/* go to sleep. */
 	spin_unlock(&pcb->futex_lock);
+
+	/* Woken by FUTEX_WAKE, by the timer, or by a signal (see wake_interruptible_threads()). */
+
+	current()->interruptible = true;
 	waiting();
+	current()->interruptible = false;
 
 	BUG_ON(local_irq_is_enabled());
 
 	spin_lock(&pcb->futex_lock);
 
-	/*
-	 * The waker dequeued us, and freed the futex if we were its last
-	 * waiter: the futex is ours to touch only if we are still queued.
-	 */
+	/* Still queued: nobody woke us through the futex. */
+	if (!list_empty(&waiter.list)) {
+		list_del(&waiter.list);
+		futex_put(waiter.futex);
 
-	if (!list_empty(&f_element.list)) {
-		list_del(&f_element.list);
-		if (list_empty(&futex->f_element)) {
-			list_del(&futex->list);
-			free(futex);
+		ret = (utime && (NOW() >= deadline)) ? -ETIMEDOUT : -EINTR;
+	}
+
+	spin_unlock(&pcb->futex_lock);
+
+out:
+	if (utime)
+		stop_timer(&timer);
+
+	local_irq_restore(flags);
+
+	/* The process is being torn down: do not return to its user space. */
+	if (current()->killed)
+		thread_exit(0);
+
+	return ret;
+}
+
+/*
+ * Wake up to nr_wake waiters of futex, then move up to nr_requeue of the
+ * remaining ones to futex_w2. Returns the number of waiters woken and requeued.
+ */
+
+static int futex_wake_requeue(pcb_t *pcb, futex_t *futex, uint32_t nr_wake, uint32_t *futex_w2, uint32_t nr_requeue)
+{
+	futex_waiter_t *waiter, *tmp;
+	futex_t *futex2 = NULL;
+	int woken = 0, requeued = 0;
+
+	list_for_each_entry_safe(waiter, tmp, &futex->f_element, list) {
+		if (woken < nr_wake) {
+			list_del_init(&waiter->list);
+
+			/* A waiter already readied by its timer or a signal is not queued twice. */
+			wake_up(waiter->tcb);
+			woken++;
+
+		} else if (requeued < nr_requeue) {
+			if (!futex2)
+				futex2 = futex_lookup(pcb, futex_w2, true);
+
+			list_move_tail(&waiter->list, &futex2->f_element);
+			waiter->futex = futex2;
+			requeued++;
+
+		} else {
+			break;
 		}
 	}
 
-	spin_unlock_irqrestore(&pcb->futex_lock, flags);
+	futex_put(futex);
 
-	return 0;
+	return woken + requeued;
 }
 
 /**
@@ -106,51 +201,51 @@ static int do_futex_wake(uint32_t *futex_w, uint32_t nr_wake)
 {
 	unsigned long flags;
 	pcb_t *pcb = current()->pcb;
-	struct list_head *pos, *p;
 	futex_t *futex;
-	queue_thread_t *f_element;
-	unsigned idx = 0;
+	int ret = 0;
 
 	flags = spin_lock_irqsave(&pcb->futex_lock);
 
-	/* Search for the futex element with futex_w as key */
-	list_for_each(pos, &pcb->futex) {
-		futex = list_entry(pos, futex_t, list);
-
-		if ((uintptr_t) futex_w == futex->key)
-			break;
-	}
-
-	/* Check if the wanted key was found in the list */
-	if (list_is_head(pos, &pcb->futex)) {
-		/* key does not exists in futex - Error */
-		spin_unlock_irqrestore(&pcb->futex_lock, flags);
-		return -EINVAL;
-	}
-
-	/* wakes at most nr_wake of the waiters that are waiting */
-	list_for_each_safe(pos, p, &futex->f_element) {
-		f_element = list_entry(pos, queue_thread_t, list);
-
-		if (idx == nr_wake)
-			break;
-
-		list_del_init(&f_element->list);
-		ready(f_element->tcb);
-
-		idx++;
-	}
-
-	/* The last waiter gone, so goes the futex: the waiters woken no longer touch it. */
-
-	if (list_empty(&futex->f_element)) {
-		list_del(&futex->list);
-		free(futex);
-	}
+	futex = futex_lookup(pcb, futex_w, false);
+	if (futex)
+		ret = futex_wake_requeue(pcb, futex, nr_wake, NULL, 0);
 
 	spin_unlock_irqrestore(&pcb->futex_lock, flags);
 
-	return idx;
+	return ret;
+}
+
+/**
+ * do_futex_requeue - wake nr_wake waiters of futex_w and move up to nr_requeue
+ * of the others to futex_w2
+ *
+ * @param cmp_val for FUTEX_CMP_REQUEUE, value *futex_w must still hold
+ * @return the number of waiters woken and requeued
+ */
+
+static int do_futex_requeue(uint32_t *futex_w, uint32_t nr_wake, uint32_t *futex_w2, uint32_t nr_requeue, bool cmp,
+			    uint32_t cmp_val)
+{
+	unsigned long flags;
+	pcb_t *pcb = current()->pcb;
+	futex_t *futex;
+	int ret = 0;
+
+	flags = spin_lock_irqsave(&pcb->futex_lock);
+
+	if (cmp && (*futex_w != cmp_val)) {
+		spin_unlock_irqrestore(&pcb->futex_lock, flags);
+		return -EAGAIN;
+	}
+
+	/* Requeueing onto the same futex leaves the remaining waiters where they are. */
+	futex = futex_lookup(pcb, futex_w, false);
+	if (futex)
+		ret = futex_wake_requeue(pcb, futex, nr_wake, futex_w2, (futex_w2 == futex_w) ? 0 : nr_requeue);
+
+	spin_unlock_irqrestore(&pcb->futex_lock, flags);
+
+	return ret;
 }
 
 SYSCALL_DEFINE6(futex, uint32_t *, uaddr, int, op, uint32_t, val, const struct timespec *, utime, uint32_t *, uaddr2, uint32_t,
@@ -160,19 +255,21 @@ SYSCALL_DEFINE6(futex, uint32_t *, uaddr, int, op, uint32_t, val, const struct t
 
 	switch (cmd) {
 	case FUTEX_WAIT:
-		return do_futex_wait(uaddr, val, utime);
+		return do_futex_wait(uaddr, val, (const struct long_timespec *) utime);
 	case FUTEX_WAKE:
 		return do_futex_wake(uaddr, val);
-	case FUTEX_FD:
 	case FUTEX_REQUEUE:
 	case FUTEX_CMP_REQUEUE:
+		/* The requeue count travels in the timeout argument. */
+		return do_futex_requeue(uaddr, val, uaddr2, (uint32_t) (uintptr_t) utime, cmd == FUTEX_CMP_REQUEUE, val3);
+	case FUTEX_FD:
 	case FUTEX_WAKE_OP:
 	case FUTEX_LOCK_PI:
 	case FUTEX_UNLOCK_PI:
 	case FUTEX_TRYLOCK_PI:
 	case FUTEX_WAIT_BITSET:
 		printk("Futex cmd '%d' not supported !\n", cmd);
-		return -EINVAL;
+		return -ENOSYS;
 	}
 
 	return -ENOSYS;
