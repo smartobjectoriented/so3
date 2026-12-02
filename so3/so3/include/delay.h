@@ -28,6 +28,7 @@
 void udelay(u64 us);
 
 void sleep(u64 ns);
+void delay_handler(void *arg);
 void msleep(uint32_t);
 void usleep(u64 us);
 
