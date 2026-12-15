@@ -102,9 +102,14 @@ python do_deploy() {
         # starts over from it.
         #
         # -rlt, not -a: see the p2 copy below.
+        #
+        # rootfs/fs is the builder's symlink to WORKDIR/fs, and rsync run as
+        # root refuses to follow a symlink an ordinary user owns: hand it the
+        # resolved directory.
+
         try:
-            utils_sudo(["rsync", "-rlt", "--keep-dirlinks",
-                        deploy_src + "/", f"{IB_ROOTFS_PATH}/fs/"], check=True)
+            utils_sudo(["rsync", "-rlt", "--keep-dirlinks", deploy_src + "/",
+                        os.path.realpath(f"{IB_ROOTFS_PATH}/fs") + "/"], check=True)
         except Exception:
             utils_sudo(["rm", "-rf", os.path.join(d.getVar('WORKDIR'), "fs")])
             raise
