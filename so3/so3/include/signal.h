@@ -110,7 +110,14 @@ struct tcb;
  * their wait; the signal itself is acted upon later, by sig_check() on the way
  * back to user space.
  */
+#ifdef CONFIG_IPC_SIGNAL
 bool signal_pending(struct tcb *tcb);
+#else
+static inline bool signal_pending(struct tcb *tcb)
+{
+	return false;
+}
+#endif
 
 SYSCALL_DECLARE(rt_sigaction, int signum, const sigaction_t *action, sigaction_t *old_action, size_t sigsize);
 SYSCALL_DECLARE(rt_sigprocmask, int how, const sigset_t *set, sigset_t *old, size_t sigsize);

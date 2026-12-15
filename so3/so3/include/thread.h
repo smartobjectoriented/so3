@@ -93,7 +93,6 @@ struct tcb {
 	/* The thread last left the CPU by blocking, not by preemption. */
 	bool blocked;
 
-#ifdef CONFIG_IPC_SIGNAL
 	/* Set while the thread sits in an interruptible blocking primitive
 	 * (see wait_for_completion_interruptible()). sys_do_kill() wakes such
 	 * threads so they can observe the signal instead of sleeping until
@@ -103,6 +102,7 @@ struct tcb {
 	 * must not be resumed behind their back. */
 	bool interruptible;
 
+#ifdef CONFIG_IPC_SIGNAL
 	/* Mask for thread's disabled signals */
 	sigset_t sig_mask;
 #endif
