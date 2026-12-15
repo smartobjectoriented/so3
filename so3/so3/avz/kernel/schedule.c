@@ -147,6 +147,8 @@ void vcpu_wake(struct domain *d)
 	sched_unlock(&d->sched->sched_data, taken);
 }
 
+#ifdef CONFIG_SOO
+
 /**
  * Take a capsule idle in WFI off its scheduler, when another one would run:
  * its CPU goes to that one instead of waiting in the capsule's WFI until its
@@ -200,6 +202,8 @@ void vcpu_unpark(struct domain *d)
 	sched_unlock(&d->sched->sched_data, taken);
 }
 
+#endif /* CONFIG_SOO */
+
 /**
  * @brief Save the CPU-related parameters which are specific to the domain
  * 	  The TTBRx registers are updated during memory context switch.
@@ -236,9 +240,11 @@ void vcpu_restore_context(struct domain *d)
 
 	gic_clear_pending_irqs();
 
+#ifdef CONFIG_SOO
 	/* Check for pending vIRQs for this domain */
 	if (current_domain->avz_shared->evtchn_upcall_pending)
 		gic_set_pending(IPI_EVENT_CHECK);
+#endif /* CONFIG_SOO */
 }
 
 void sched_destroy_domain(struct domain *d)

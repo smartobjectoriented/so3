@@ -92,7 +92,9 @@ struct domain *domain_create(domid_t domid, int cpu_id)
 		d->is_paused_by_controller = 1;
 		atomic_inc(&d->pause_count);
 
+#ifdef CONFIG_SOO
 		evtchn_init(d);
+#endif /* CONFIG_SOO */
 	}
 
 	arch_domain_create(d, cpu_id);

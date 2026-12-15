@@ -242,11 +242,10 @@ void do_avz_hypercall(void *__args)
 		do_domctl(&args->u.avz_domctl_args.domctl);
 		break;
 
+#ifdef CONFIG_SOO
 	case AVZ_EVENT_CHANNEL_OP:
 		do_event_channel_op(args);
 		break;
-
-#ifdef CONFIG_SOO
 
 	case AVZ_GRANT_TABLE_OP:
 		do_gnttab(&args->u.avz_gnttab_args.gnttab_op);

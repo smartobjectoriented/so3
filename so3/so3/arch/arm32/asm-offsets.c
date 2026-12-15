@@ -43,7 +43,9 @@ int main(void)
 
 	DEFINE(OFFSET_AVZ_SHARED, offsetof(struct domain, avz_shared));
 
+#ifdef CONFIG_SOO
 	DEFINE(OFFSET_EVTCHN_UPCALL_PENDING, offsetof(struct avz_shared, evtchn_upcall_pending));
+#endif
 
 	DEFINE(OFFSET_HYPERVISOR_CALLBACK, offsetof(struct avz_shared, vectors_vaddr));
 	DEFINE(OFFSET_DOMCALL_CALLBACK, offsetof(struct avz_shared, domcall_vaddr));
