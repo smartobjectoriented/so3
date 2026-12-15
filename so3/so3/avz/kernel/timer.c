@@ -55,9 +55,12 @@ void agency_timer_interrupt(void)
 
 void timer_interrupt(bool periodic)
 {
+#ifdef CONFIG_SOO
 	int i;
+#endif
 
 	if (periodic) {
+#ifdef CONFIG_SOO
 		/* Now check for ticking the guest containers which need periodic ticks. */
 		for (i = 2; i < MAX_DOMAINS; i++) {
 			/*
@@ -77,12 +80,15 @@ void timer_interrupt(bool periodic)
 				}
 			}
 		}
+#endif /* CONFIG_SOO */
 	} else {
 		agency_timer_interrupt();
 	}
 
 	raise_softirq(TIMER_SOFTIRQ);
 }
+
+#ifdef CONFIG_SOO
 
 extern void send_guest_virq(struct domain *d, int virq);
 
@@ -100,3 +106,5 @@ void send_timer_event(struct domain *d)
 
 	send_guest_virq(d, VIRQ_TIMER);
 }
+
+#endif /* CONFIG_SOO */

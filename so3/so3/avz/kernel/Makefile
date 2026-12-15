@@ -9,7 +9,7 @@ obj-${CONFIG_SOO} += capsule_build.o
 
 obj-y += domain.o
 obj-y += setup.o
-obj-y += event_channel.o
+obj-${CONFIG_SOO} += event_channel.o
 obj-y += keyhandler.o
 obj-y += timer.o
 obj-y += sched_flip.o 

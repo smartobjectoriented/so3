@@ -269,27 +269,12 @@ struct avz_shared {
 	/* Other fields related to domain life */
 
 	unsigned long domain_stack;
-	uint8_t evtchn_upcall_pending;
-
-	/*
-	 * A domain can create "event channels" on which it can send and receive
-	 * asynchronous event notifications.
-	 * Each event channel is assigned a bit in evtchn_pending and its modification has to be
-	 * kept atomic.
-	 */
-
-	volatile bool evtchn_pending[NR_EVTCHN];
-
-	atomic_t dc_event;
 
 	/* This field is used when taking a snapshot of us. It will be
 	 * useful to restore later. Some timer deadlines are based on it and
 	 * will need to be updated accordingly.
 	 */
 	u64 current_s_time;
-
-	/* Used to store a signature for consistency checking, for example after a snapshot restoration */
-	char signature[4];
 };
 
 #endif /* !CONFIG_SOO */
